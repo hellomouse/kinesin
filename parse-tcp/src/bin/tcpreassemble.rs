@@ -1,17 +1,16 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 use clap::Parser as ClapParser;
 use eyre::Context;
+use minipcap::{linktype, PcapReader, TsPrecision};
 use parse_tcp::flow_table::FlowTable;
 use parse_tcp::handler::{DirectoryOutputHandler, DirectoryOutputSharedInfo, DumpHandler};
 use parse_tcp::parser::{ParseLayer, TcpParser};
 use parse_tcp::serialized::PacketExtra;
 use parse_tcp::{initialize_logging, TcpMeta};
-use pcap_parser::traits::PcapReaderIterator;
-use pcap_parser::{LegacyPcapReader, Linktype, PcapBlockOwned, PcapError};
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, warn};
 
 const PCAP_READER_BUFFER_SIZE: usize = 4 << 20; // 4 MB
 
@@ -107,92 +106,56 @@ fn write_to_dir(input: FileOrStdinReader, out_dir: PathBuf) -> eyre::Result<()> 
 }
 
 fn parse_packets(
-    reader: impl Read,
+    mut reader: impl Read,
     mut handler: impl FnMut(TcpMeta, &[u8], PacketExtra) -> eyre::Result<()>,
 ) -> eyre::Result<()> {
+    let mut pcap =
+        PcapReader::new(PCAP_READER_BUFFER_SIZE).wrap_err("failed to create PcapReader")?;
     let mut parser = TcpParser::new();
     let mut packet_counter = 0u64;
-    read_pcap_legacy(reader, |block| match block {
-        PcapBlockOwned::LegacyHeader(hdr) => {
-            debug!("pcap linktype: {:?}", hdr.network);
-            let layer = match hdr.network {
-                Linktype::ETHERNET => ParseLayer::Link,
-                Linktype::RAW => ParseLayer::IP,
-                Linktype::IPV4 => ParseLayer::IP,
-                Linktype::IPV6 => ParseLayer::IP,
-                Linktype::NULL => ParseLayer::BsdLoopback,
-                _ => eyre::bail!("pcap header: unknown link type {:?}", hdr.network),
+    loop {
+        let n = match reader.read(pcap.space()) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).wrap_err("read error occured while reading pcap"),
+        };
+        pcap.commit(n);
+
+        if pcap.header().is_none() {
+            let Some(hdr) = pcap.read_header().wrap_err("failed to read pcap header")? else {
+                continue;
             };
-            parser.layer = layer;
-            Ok(())
+            debug!("pcap linktype: {}", hdr.linktype);
+            parser.layer = match hdr.link_type() {
+                linktype::ETHERNET => ParseLayer::Link,
+                linktype::RAW | linktype::IPV4 | linktype::IPV6 => ParseLayer::IP,
+                linktype::NULL => ParseLayer::BsdLoopback,
+                _ => eyre::bail!("pcap header: unknown link type {}", hdr.linktype),
+            };
         }
-        PcapBlockOwned::Legacy(packet) => {
+
+        while let Some(pkt) = pcap.next_packet().wrap_err("failed to parse pcap")? {
             let index = packet_counter;
             packet_counter += 1;
+            let ts_usec = match pkt.header.ts_precision {
+                TsPrecision::Micro => pkt.header.ts_frac,
+                TsPrecision::Nano => pkt.header.ts_frac / 1000,
+            };
             let extra = PacketExtra::LegacyPcap {
                 index,
-                ts_sec: packet.ts_sec,
-                ts_usec: packet.ts_usec,
+                ts_sec: pkt.header.ts_sec,
+                ts_usec,
             };
-
-            if let Some((meta, data)) = parser.parse_packet(packet.data) {
+            if let Some((meta, data)) = parser.parse_packet(pkt.data()) {
                 handler(meta, data, extra)?;
-            };
-            Ok(())
+            }
         }
-        PcapBlockOwned::NG(_) => unreachable!("read pcapng block in plain pcap"),
-    })
-}
+    }
 
-fn read_pcap_legacy(
-    reader: impl Read,
-    mut handler: impl FnMut(PcapBlockOwned<'_>) -> eyre::Result<()>,
-) -> eyre::Result<()> {
-    let mut pcap_reader = LegacyPcapReader::new(PCAP_READER_BUFFER_SIZE, reader)
-        .wrap_err("failed to create LegacyPcapReader")?;
-    loop {
-        match pcap_reader.next() {
-            Ok((offset, block)) => {
-                handler(block)?;
-                pcap_reader.consume(offset);
-            }
-            Err(PcapError::Eof) => {
-                debug!("eof");
-                break;
-            }
-            Err(PcapError::UnexpectedEof) => {
-                error!("unexpected eof while reading pcap");
-                break;
-            }
-            Err(PcapError::Incomplete(needed)) => {
-                trace!("refilling pcap reader buffer (needed {needed} bytes)");
-                if needed > PCAP_READER_BUFFER_SIZE / 2 {
-                    eyre::bail!(
-                        "packet size exceeded limit! pcap-parser wanted {needed} more bytes"
-                    );
-                }
-                match pcap_reader.refill() {
-                    Ok(()) => {}
-                    // only valid result is ReadError
-                    Err(PcapError::ReadError) => {
-                        eyre::bail!("read error occured while reading pcap");
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            Err(PcapError::HeaderNotRecognized) => {
-                eyre::bail!("header not recognized (invalid pcap file?)");
-            }
-            Err(PcapError::NomError(_, kind) | PcapError::OwnedNomError(_, kind)) => {
-                eyre::bail!("error parsing pcap (nom): {kind:?}");
-            }
-            Err(PcapError::ReadError) => {
-                eyre::bail!("read error occured while reading pcap");
-            }
-            Err(PcapError::BufferTooSmall) => {
-                eyre::bail!("pcap read buffer too small");
-            }
-        }
+    match pcap.finish() {
+        Ok(_) => debug!("eof"),
+        Err(e) => error!("unexpected eof while reading pcap: {e}"),
     }
     Ok(())
 }

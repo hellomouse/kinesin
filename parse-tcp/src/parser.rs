@@ -66,6 +66,11 @@ impl TcpParser {
                     header.destination_addr().into(),
                 )
             }
+            InternetSlice::Arp(_) => {
+                trace!("ignoring packet: arp");
+                self.ignored += 1;
+                return None;
+            }
         };
 
         let mut option_window_scale = None;
