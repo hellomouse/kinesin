@@ -205,7 +205,11 @@ impl StreamInboundState {
     /// return the highest offset into the stream for which no gaps exist
     /// between it and `buffer_offset`
     pub fn max_contiguous_offset(&self) -> Option<u64> {
-        self.received.peek_first().map(|r| r.end)
+        self.received
+            .peek_first()
+            // ensure segment is anchored to start
+            .filter(|r| r.start <= self.buffer_offset)
+            .map(|r| r.end)
     }
 
     /// read available bytes from start of buffer
@@ -300,5 +304,24 @@ pub mod test {
         inbound.advance_buffer(2);
         assert!(inbound.read_segment(1..1).is_none());
         assert!(inbound.read_segment(2..2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn leading_gap_not_contiguous() {
+        let mut inbound = StreamInboundState::new(4096, true);
+        // gap at start
+        assert_eq!(
+            inbound.receive_segment(10, b"late"),
+            ReceiveSegmentResult::Received
+        );
+        assert_eq!(inbound.max_contiguous_offset(), None);
+        assert!(inbound.read_next(4).is_none());
+
+        // filling the gap makes everything readable
+        assert_eq!(
+            inbound.receive_segment(0, b"0123456789"),
+            ReceiveSegmentResult::Received
+        );
+        assert_eq!(inbound.max_contiguous_offset(), Some(14));
     }
 }
