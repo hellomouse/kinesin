@@ -417,6 +417,89 @@ impl Write for PcapReader {
     }
 }
 
+/// Zero-copy pcap parser over a complete in-memory file.
+///
+/// Packets borrow directly from the input slice, so no buffer is needed.
+/// Errors match [`PcapReader`]: call [`finish`](Self::finish) after
+/// [`next_packet`](Self::next_packet) returns `Ok(None)` to detect truncation.
+///
+/// ```
+/// # use minipcap::SliceReader;
+/// # fn run(file: &[u8]) -> minipcap::Result<()> {
+/// let mut reader = SliceReader::new(file);
+/// while let Some((header, data)) = reader.next_packet()? {
+///     println!("{} bytes at {}", data.len(), header.ts_sec);
+/// }
+/// reader.finish()?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct SliceReader<'a> {
+    data: &'a [u8],
+    header: Option<GlobalHeader>,
+}
+
+impl<'a> SliceReader<'a> {
+    pub fn new(data: &'a [u8]) -> SliceReader<'a> {
+        SliceReader { data, header: None }
+    }
+
+    /// The global header, once it has been read.
+    pub fn header(&self) -> Option<&GlobalHeader> {
+        self.header.as_ref()
+    }
+
+    /// Read the global header if it has not been read yet. Returns `Ok(None)`
+    /// if the input is shorter than a global header.
+    pub fn read_header(&mut self) -> Result<Option<&GlobalHeader>> {
+        if self.header.is_none() {
+            if self.data.len() < GLOBAL_HEADER_LEN {
+                return Ok(None);
+            }
+            let h = GlobalHeader::parse(self.data)?;
+            self.data = &self.data[GLOBAL_HEADER_LEN..];
+            self.header = Some(h);
+        }
+        Ok(self.header.as_ref())
+    }
+
+    /// Return the next packet, or `Ok(None)` at the end of the input
+    /// (including when the remaining bytes are an incomplete record).
+    pub fn next_packet(&mut self) -> Result<Option<(PacketHeader, &'a [u8])>> {
+        let Some(&global) = self.read_header()? else {
+            return Ok(None);
+        };
+        if self.data.len() < PACKET_HEADER_LEN {
+            return Ok(None);
+        }
+        let header = PacketHeader::parse(self.data, &global);
+        let record_len = header.record_len();
+        if self.data.len() < record_len {
+            return Ok(None);
+        }
+        let data = &self.data[PACKET_HEADER_LEN..record_len];
+        self.data = &self.data[record_len..];
+        Ok(Some((header, data)))
+    }
+
+    /// Check that the input ended cleanly. Call after
+    /// [`next_packet`](Self::next_packet) has returned `Ok(None)`.
+    pub fn finish(&self) -> Result<()> {
+        if self.header.is_none() {
+            Err(Error::TruncatedHeader {
+                have: self.data.len(),
+            })
+        } else if !self.data.is_empty() {
+            Err(Error::UnexpectedEof {
+                leftover: self.data.len(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +841,80 @@ mod tests {
         r.write_all(&file[..30]).unwrap();
         assert!(r.next_packet().unwrap().is_none());
         assert_eq!(r.into_buffer().data(), &file[24..30]);
+    }
+
+    fn run_slice(file: &[u8]) -> (Vec<(PacketHeader, Vec<u8>)>, Result<()>) {
+        let mut r = SliceReader::new(file);
+        let mut out = Vec::new();
+        while let Some((h, d)) = r.next_packet().unwrap() {
+            out.push((h, d.to_vec()));
+        }
+        (out, r.finish())
+    }
+
+    #[test]
+    fn slice_matches_streaming() {
+        for (magic, big, prec) in [
+            (MAGIC_USEC, false, TsPrecision::Micro),
+            (MAGIC_NSEC, true, TsPrecision::Nano),
+        ] {
+            let pkts = sample();
+            let file = build(magic, big, 1, &pkts);
+            let (out, fin) = run_slice(&file);
+            check(&out, &pkts, prec);
+            assert!(fin.is_ok());
+            assert_eq!(out, run(&file, 256, 7).0);
+        }
+    }
+
+    #[test]
+    fn slice_header() {
+        let file = build(MAGIC_USEC, false, 101, &sample());
+        let mut r = SliceReader::new(&file);
+        assert!(r.header().is_none());
+        assert_eq!(r.read_header().unwrap().unwrap().link_type(), 101);
+        assert_eq!(r.header().unwrap().snaplen, 65535);
+    }
+
+    #[test]
+    fn slice_header_only_is_ok() {
+        let file = build(MAGIC_USEC, false, 1, &[]);
+        let (out, fin) = run_slice(&file);
+        assert!(out.is_empty());
+        assert!(fin.is_ok());
+    }
+
+    #[test]
+    fn slice_truncated() {
+        let file = build(MAGIC_USEC, false, 1, &[]);
+        assert_eq!(
+            run_slice(&file[..10]).1.unwrap_err(),
+            Error::TruncatedHeader { have: 10 }
+        );
+        assert_eq!(
+            run_slice(&[]).1.unwrap_err(),
+            Error::TruncatedHeader { have: 0 }
+        );
+
+        let pkts = sample();
+        let file = build(MAGIC_USEC, false, 1, &pkts);
+        let cut = file.len() - pkts[3].data.len() + 3;
+        let (out, fin) = run_slice(&file[..cut]);
+        check(&out, &pkts[..3], TsPrecision::Micro);
+        assert_eq!(fin.unwrap_err(), Error::UnexpectedEof { leftover: 19 });
+        // cut inside a packet header
+        let (out, fin) = run_slice(&file[..file.len() - pkts[3].data.len() - 5]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(fin.unwrap_err(), Error::UnexpectedEof { leftover: 11 });
+    }
+
+    #[test]
+    fn slice_bad_magic() {
+        let mut file = build(MAGIC_USEC, false, 1, &[]);
+        file[..4].copy_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+        assert_eq!(
+            SliceReader::new(&file).next_packet().unwrap_err(),
+            Error::UnsupportedPcapng
+        );
     }
 }
