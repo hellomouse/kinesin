@@ -1,0 +1,12 @@
+[package]
+name = "parse-tcp-types"
+description = "serializable types produced by the parse-tcp reassembler"
+version = "0.1.0"
+repository = "https://github.com/hellomouse/kinesin"
+edition = "2021"
+authors = ["iczero <iczero@hellomouse.net>"]
+license = "MPL-2.0"
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true

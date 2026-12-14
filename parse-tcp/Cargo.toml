@@ -22,6 +22,7 @@ kinesin-rdt.workspace = true
 libc.workspace = true
 minipcap.workspace = true
 parking_lot.workspace = true
+parse-tcp-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

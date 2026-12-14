@@ -1,9 +1,7 @@
-use std::fmt::Display;
-
 use tracing::{debug, info_span, trace, warn};
 use uuid::Uuid;
 
-use crate::flow_table::{Flow, FlowCompare};
+use crate::flow_table::{Flow, FlowCompare, FlowExt};
 use crate::serialized::PacketExtra;
 use crate::stream::{in_range_wrapping, Stream, RESET_MAX_LOOKAHEAD};
 use crate::ConnectionHandler;
@@ -43,35 +41,7 @@ pub enum ConnectionState {
     Desync,
 }
 
-/// packet direction
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    /// forward direction: client -> server, assuming client is whoever sent the
-    /// first SYN
-    Forward,
-    /// reverse direction: server -> client, assuming client is whoever sent the
-    /// first SYN
-    Reverse,
-}
-
-impl Direction {
-    pub fn swap(self) -> Direction {
-        match self {
-            Direction::Forward => Direction::Reverse,
-            Direction::Reverse => Direction::Forward,
-        }
-    }
-}
-
-impl Display for Direction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Direction::Forward => write!(f, "forward")?,
-            Direction::Reverse => write!(f, "reverse")?,
-        }
-        Ok(())
-    }
-}
+pub use parse_tcp_types::Direction;
 
 /// object representing TCP connection
 pub struct Connection<H: ConnectionHandler> {

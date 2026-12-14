@@ -442,11 +442,20 @@ dependencies = [
  "libc",
  "minipcap",
  "parking_lot",
+ "parse-tcp-types",
  "serde",
  "serde_json",
  "tracing",
  "tracing-error",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "parse-tcp-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "uuid",
 ]
 
